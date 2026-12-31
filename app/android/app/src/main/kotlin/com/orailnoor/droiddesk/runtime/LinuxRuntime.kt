@@ -398,6 +398,13 @@ class LinuxRuntime(private val context: Context) {
                 Acquire::http::Timeout "30";
                 Acquire::https::Timeout "30";
                 DPkg::Lock::Timeout "60";
+                // Never let dpkg stop an unattended install on a conffile
+                // prompt (tls/openssl.cnf during desktop setup, and any later
+                // upgrade of a config we relocated). The setup log is
+                // read-only and offers no input path, so one question blocks
+                // the whole install forever. Take the packaged file when the
+                // current one is untouched, otherwise keep the existing one.
+                Dpkg::Options { "--force-confdef"; "--force-confold"; };
                 """.trimIndent()
             )
             Log.i(TAG, "Created apt config override at ${confFile.absolutePath}")
@@ -507,6 +514,15 @@ class LinuxRuntime(private val context: Context) {
                 export PATH="${prefixDir.absolutePath}/bin:${'$'}PATH"
                 export LD_LIBRARY_PATH="${prefixDir.absolutePath}/lib${'$'}{LD_LIBRARY_PATH:+:${'$'}LD_LIBRARY_PATH}"
                 export LD_PRELOAD="${prefixDir.absolutePath}/lib/libsocket_hook.so${'$'}{LD_PRELOAD:+:${'$'}LD_PRELOAD}"
+                # The app's install flow runs dpkg over a pipe, so any question
+                # (conffile prompt, debconf) waits forever. Answer those
+                # non-interactively only when no terminal is attached; an
+                # interactive shell keeps dpkg's normal prompts.
+                conffile_opts=""
+                if [ ! -t 0 ]; then
+                    export DEBIAN_FRONTEND=noninteractive
+                    conffile_opts="--force-confdef --force-confold"
+                fi
                 # dpkg requires admindir to be inside root. Strip any caller-provided
                 # --root/--admindir (and their values) and prepend our own before any
                 # trailing filenames/apt separators so dpkg parses them as options.
@@ -538,7 +554,7 @@ class LinuxRuntime(private val context: Context) {
                 cd "${prefixDir.absolutePath}" || exit 1
                 scan_marker="${tmpDir.absolutePath}/dpkg-shebang-scan-${'$'}${'$'}"
                 : > "${'$'}scan_marker"
-                "${dpkgReal.absolutePath}" --force-not-root --force-script-chrootless --root="${dpkgRoot.absolutePath}" --admindir="${dpkgRoot.absolutePath}/var/lib/dpkg" ${'$'}args
+                "${dpkgReal.absolutePath}" --force-not-root --force-script-chrootless ${'$'}conffile_opts --root="${dpkgRoot.absolutePath}" --admindir="${dpkgRoot.absolutePath}/var/lib/dpkg" ${'$'}args
                 status=${'$'}?
                 "${relocateShebangs.absolutePath}" "${'$'}scan_marker"
                 rm -f "${'$'}scan_marker"
@@ -1258,10 +1274,15 @@ class LinuxRuntime(private val context: Context) {
         // command is therefore allowed to fail specifically when that recovery
         // pass succeeds and all requested packages are present.
         Log.i(TAG, "Running: $cmd")
+        // The setup log has no input path, so a single conffile or debconf
+        // question would block the install forever. The apt config and the
+        // dpkg wrapper already answer non-interactively; set the frontend here
+        // as well because `pkg install` goes through apt, not the wrapper.
+        val nonInteractive = "DEBIAN_FRONTEND=noninteractive"
         val boundedCommand = if (cmd.startsWith("dpkg --configure")) {
-            "timeout --signal=TERM --kill-after=5s 90s $cmd"
+            "$nonInteractive timeout --signal=TERM --kill-after=5s 90s $cmd"
         } else {
-            cmd
+            "$nonInteractive $cmd"
         }
         val installOutput = executeCommand(boundedCommand)
         patchShebangs(force = true)
@@ -1270,7 +1291,8 @@ class LinuxRuntime(private val context: Context) {
             installOutput
         } else {
             executeCommand(
-                "timeout --signal=TERM --kill-after=5s 90s dpkg --configure -a",
+                "DEBIAN_FRONTEND=noninteractive " +
+                    "timeout --signal=TERM --kill-after=5s 90s dpkg --configure -a",
             )
         }
         if (configureOutput.startsWith("Error:")) {
